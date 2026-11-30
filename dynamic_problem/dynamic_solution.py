@@ -1,354 +1,376 @@
+"""
+Set Cover guloso — experimento de escalabilidade (|U| = 10..1000, |F| = 10 fixo).
+
+Para cada tamanho n do universo, gera REPS instâncias aleatórias e, em cada uma:
+  1. executa o guloso instrumentado, contando operações elementares por componente;
+  2. calcula o ótimo exato (bitmask sobre as 2^|F| subfamílias) para medir a
+     qualidade do guloso;
+  3. conta os subconjuntos indispensáveis (que possuem elemento exclusivo) —
+     um limite inferior para qualquer cobertura;
+  4. mede (em fase separada, com n em ordem aleatória) o tempo real do guloso
+     sem instrumentação, para validar o modelo de custo.
+
+Saídas (em dynamic_problem/):
+  * results.json  — parâmetros, resumo estatístico e agregados por n;
+  * figures/*.png — gerados por dynamic_plots.py (chamado ao final).
+
+Uso:
+    python dynamic_problem/dynamic_solution.py
+"""
+
 from __future__ import annotations
 
+import gc
 import json
 import os
 import random
+import statistics
 import sys
-import matplotlib.pyplot as plt
+import time
+
 import numpy as np
 
+# --- Parâmetros do experimento ----------------------------------------------
+MIN_U, MAX_U = 10, 1000
+NUM_SUBSETS = 10        # m = |F|
+SUBSET_PROB = 0.35      # fração de U amostrada a mais por subconjunto
+REPS = 10               # instâncias por tamanho n
+SEED = 42
+TIMING_REPS = 3         # instâncias por n usadas na medição de tempo
+TIMING_ROUNDS = 5       # rodadas, cada uma em ordem aleatória de n; vale o menor tempo
+
+
+# ---------------------------------------------------------------------------
+# Geração de instâncias
+# ---------------------------------------------------------------------------
 
 def generate_instance(
     universe_size: int,
-    num_subsets: int = 10,
-    subset_prob: float = 0.35,
+    num_subsets: int = NUM_SUBSETS,
+    subset_prob: float = SUBSET_PROB,
     rng: random.Random | None = None,
 ) -> tuple[set[int], dict[str, set[int]]]:
     """
-    Gera dinamicamente um universo U = {1, ..., universe_size} e uma família F
-    com `num_subsets` subconjuntos (fixado em 10 por padrão), garantindo que a
-    união de todos os subconjuntos em F cubra 100% de U.
+    Gera U = {1, ..., n} e uma família F com `num_subsets` subconjuntos cuja
+    união é U:
+      1. Garantia de viabilidade: cada u ∈ U é sorteado para um S_i uniforme.
+      2. Sobreposição: cada S_i recebe ainda uma amostra (sem reposição) de
+         k = max(1, ⌊subset_prob · n⌋) elementos de U.
     """
-    if rng is None:
-        rng = random.Random()
-
+    rng = rng or random.Random()
     universe = set(range(1, universe_size + 1))
-    subset_names = [f"S{i}" for i in range(1, num_subsets + 1)]
-    subsets: dict[str, set[int]] = {name: set() for name in subset_names}
+    names = [f"S{i}" for i in range(1, num_subsets + 1)]
+    subsets: dict[str, set[int]] = {name: set() for name in names}
 
-    # 1. Garantia de cobertura viável: todo elemento u in U é alocado a pelo menos um S_i
-    for u in universe:
-        chosen_subset = rng.choice(subset_names)
-        subsets[chosen_subset].add(u)
+    for u, name in zip(range(1, universe_size + 1), rng.choices(names, k=universe_size)):
+        subsets[name].add(u)
 
-    # 2. Popula os subconjuntos com elementos adicionais com probabilidade `subset_prob`
-    #    para criar sobreposições realistas entre os conjuntos de F.
-    k_sample = max(1, int(universe_size * subset_prob))
-    universe_list = list(universe)
-    for name in subset_names:
-        extra_elements = rng.sample(universe_list, k=min(k_sample, universe_size))
-        subsets[name].update(extra_elements)
+    k = max(1, int(universe_size * subset_prob))
+    population = range(1, universe_size + 1)
+    for name in names:
+        subsets[name].update(rng.sample(population, k=min(k, universe_size)))
 
     return universe, subsets
+
+
+# ---------------------------------------------------------------------------
+# Algoritmos
+# ---------------------------------------------------------------------------
+
+def greedy_set_cover(universe: set[int], subsets: dict[str, set[int]]) -> list[str]:
+    """Guloso sem instrumentação (o mesmo de static_solution.py) — usado na medição de tempo."""
+    uncovered = set(universe)
+    chosen: list[str] = []
+    while uncovered:
+        best = max(subsets, key=lambda name: len(subsets[name] & uncovered))
+        newly_covered = subsets[best] & uncovered
+        if not newly_covered:
+            raise ValueError("Impossível cobrir o universo U com a família F fornecida.")
+        chosen.append(best)
+        uncovered -= newly_covered
+    return chosen
 
 
 def greedy_set_cover_with_cost(
     universe: set[int],
     subsets: dict[str, set[int]],
-) -> tuple[list[str], int, int]:
+) -> tuple[list[str], dict[str, int], int]:
     """
-    Resolve o Set Cover usando a heurística gulosa e contabiliza o custo
-    (quantidade de operações elementares realizadas).
+    Guloso instrumentado. Modelo de custo (operações elementares):
+      * copy          — cópia inicial `uncovered = set(U)`: n operações;
+      * intersections — cada `S & uncovered` percorre o menor dos dois conjuntos
+                        (CPython): min(|S|, |uncovered|) consultas de hash;
+      * comparisons   — 1 comparação com o melhor candidato por subconjunto avaliado;
+      * removals      — `uncovered -= novos`: |novos| remoções. Como cada elemento
+                        sai de `uncovered` exatamente uma vez, totaliza n.
 
-    Contagem de operações (`ops`):
-      - Cópia inicial do universo: |U| operações.
-      - Em cada passo do laço `while uncovered`:
-          * Para cada subconjunto S em F:
-            A interseção `S & uncovered` verifica pertinência para cada elemento
-            do menor conjunto (ou percorre S), custando `min(|S|, |uncovered|)`
-            operações de consulta hash + 1 operação de comparação do máximo.
-          * Atualização `uncovered -= best_newly_covered`:
-            Custa `|best_newly_covered|` operações de remoção.
-
-    Retorna:
-        - chosen: lista de nomes dos subconjuntos escolhidos.
-        - total_ops: quantidade total de operações elementares (nível de elementos).
-        - subset_evals: quantidade de avaliações de subconjuntos (passos * |F|).
+    Retorna (escolhidos, custos por componente, avaliações de subconjuntos).
     """
     uncovered = set(universe)
-    total_ops = len(universe)  # custo de inicializar `uncovered`
+    cost = {"copy": len(universe), "intersections": 0, "comparisons": 0, "removals": 0}
     subset_evals = 0
     chosen: list[str] = []
 
     while uncovered:
         best_name = ""
         best_newly_covered: set[int] = set()
-
         for name, s in subsets.items():
             subset_evals += 1
-            # Custo da interseção entre dois sets em Python: O(min(|s|, |uncovered|))
-            total_ops += min(len(s), len(uncovered)) + 1
-            candidate_covered = s & uncovered
-
-            if len(candidate_covered) > len(best_newly_covered):
-                best_name = name
-                best_newly_covered = candidate_covered
+            cost["intersections"] += min(len(s), len(uncovered))
+            cost["comparisons"] += 1
+            candidate = s & uncovered
+            if len(candidate) > len(best_newly_covered):  # empate: mantém o primeiro
+                best_name, best_newly_covered = name, candidate
 
         if not best_newly_covered:
             raise ValueError("Impossível cobrir o universo U com a família F fornecida.")
 
         chosen.append(best_name)
-        # Custo da diferença de conjuntos (remoção dos elementos cobertos)
-        total_ops += len(best_newly_covered)
+        cost["removals"] += len(best_newly_covered)
         uncovered -= best_newly_covered
 
-    return chosen, total_ops, subset_evals
+    return chosen, cost, subset_evals
 
 
-def run_experiment(
-    min_u: int = 10,
-    max_u: int = 1000,
-    num_subsets: int = 10,
-    seed: int = 42,
-) -> dict[str, list[int]]:
+def to_bitmasks(subsets: dict[str, set[int]]) -> list[int]:
+    """Representa cada subconjunto como um inteiro: bit (u-1) ligado ⇔ u ∈ S."""
+    masks = []
+    for s in subsets.values():
+        bits = bytearray((max(s) + 8) // 8)
+        for u in s:
+            bits[(u - 1) >> 3] |= 1 << ((u - 1) & 7)
+        masks.append(int.from_bytes(bits, "little"))
+    return masks
+
+
+def exact_cover_size(masks: list[int], full: int) -> int:
     """
-    Executa o experimento variando |U| de `min_u` (10) até `max_u` (1000),
-    mantendo |F| = 10 constante.
+    Tamanho da cobertura ótima por enumeração das 2^m subfamílias com
+    programação dinâmica sobre bitmasks: union[A] = union[A sem o menor bit] | S_bit.
+    Custo O(2^m) operações OR sobre inteiros de n bits — viável para m = 10.
     """
-    rng = random.Random(seed)
-    sizes: list[int] = []
-    element_ops: list[int] = []
-    subset_evals_list: list[int] = []
-    cover_sizes: list[int] = []
+    m = len(masks)
+    union = [0] * (1 << m)
+    best = m
+    for family in range(1, 1 << m):
+        low = family & -family
+        union[family] = union[family ^ low] | masks[low.bit_length() - 1]
+        if union[family] == full:
+            best = min(best, family.bit_count())
+    return best
 
-    for n in range(min_u, max_u + 1):
-        universe, subsets = generate_instance(
-            universe_size=n,
-            num_subsets=num_subsets,
-            subset_prob=0.35,
-            rng=rng,
+
+def count_indispensable(masks: list[int]) -> int:
+    """Nº de subconjuntos com algum elemento exclusivo (presentes em toda cobertura)."""
+    m = len(masks)
+    prefix, suffix = [0] * (m + 1), [0] * (m + 1)
+    for i in range(m):
+        prefix[i + 1] = prefix[i] | masks[i]
+        suffix[m - 1 - i] = suffix[m - i] | masks[m - 1 - i]
+    return sum(1 for i in range(m) if masks[i] & ~(prefix[i] | suffix[i + 1]))
+
+
+def instance_rng(n: int, rep: int) -> random.Random:
+    """Semente determinística por instância (n, rep): permite regenerá-la em qualquer ordem."""
+    return random.Random(f"{SEED}-{n}-{rep}")
+
+
+def measure_runtime() -> dict[int, float]:
+    """
+    Tempo real do guloso (sem instrumentação), em µs, por tamanho n.
+
+    Para que oscilações da máquina (frequência da CPU, outros processos) não se
+    confundam com o efeito de n, cada rodada percorre as instâncias em ORDEM
+    ALEATÓRIA; o tempo de cada instância é o mínimo entre as rodadas, e o de
+    cada n é a mediana entre as suas instâncias.
+    """
+    keys = [(n, rep) for n in range(MIN_U, MAX_U + 1) for rep in range(TIMING_REPS)]
+    best = {key: float("inf") for key in keys}
+    order_rng = random.Random(SEED)
+    gc.disable()
+    try:
+        for rnd in range(1, TIMING_ROUNDS + 1):
+            order_rng.shuffle(keys)
+            for n, rep in keys:
+                universe, subsets = generate_instance(n, rng=instance_rng(n, rep))
+                t0 = time.perf_counter_ns()
+                greedy_set_cover(universe, subsets)
+                best[(n, rep)] = min(best[(n, rep)], time.perf_counter_ns() - t0)
+            print(f"   … rodada de tempo {rnd}/{TIMING_ROUNDS} concluída", flush=True)
+    finally:
+        gc.enable()
+    return {
+        n: statistics.median(best[(n, rep)] for rep in range(TIMING_REPS)) / 1000.0
+        for n in range(MIN_U, MAX_U + 1)
+    }
+
+
+# ---------------------------------------------------------------------------
+# Experimento
+# ---------------------------------------------------------------------------
+
+def run_experiment() -> list[dict]:
+    rows: list[dict] = []
+
+    for n in range(MIN_U, MAX_U + 1):
+        full = (1 << n) - 1
+        ops, comps, evals, greedy, optimal, indisp = [], [], [], [], [], []
+
+        for rep in range(REPS):
+            universe, subsets = generate_instance(n, rng=instance_rng(n, rep))
+            chosen, cost, n_evals = greedy_set_cover_with_cost(universe, subsets)
+            assert cost["removals"] == n and set().union(*(subsets[c] for c in chosen)) == universe
+            assert chosen == greedy_set_cover(universe, subsets)
+
+            masks = to_bitmasks(subsets)
+            ops.append(sum(cost.values()))
+            comps.append(cost)
+            evals.append(n_evals)
+            greedy.append(len(chosen))
+            optimal.append(exact_cover_size(masks, full))
+            indisp.append(count_indispensable(masks))
+
+        rows.append(
+            {
+                "universe_size": n,
+                "element_ops": {
+                    "mean": statistics.fmean(ops),
+                    "std": statistics.pstdev(ops),
+                    "min": min(ops),
+                    "max": max(ops),
+                },
+                "ops_components_mean": {
+                    key: statistics.fmean(c[key] for c in comps) for key in comps[0]
+                },
+                "subset_evals_mean": statistics.fmean(evals),
+                "greedy_cover": {
+                    "mean": statistics.fmean(greedy),
+                    "min": min(greedy),
+                    "max": max(greedy),
+                },
+                "optimal_cover_mean": statistics.fmean(optimal),
+                "indispensable_mean": statistics.fmean(indisp),
+                "greedy_suboptimal": sum(g > o for g, o in zip(greedy, optimal)),
+                "max_ratio": max(g / o for g, o in zip(greedy, optimal)),
+            }
         )
-        chosen, ops, evals = greedy_set_cover_with_cost(universe, subsets)
 
-        sizes.append(n)
-        element_ops.append(ops)
-        subset_evals_list.append(evals)
-        cover_sizes.append(len(chosen))
+        if n % 100 == 0:
+            print(f"   … n = {n:>4} concluído", flush=True)
+
+    runtime = measure_runtime()
+    for row in rows:
+        row["time_us_median"] = runtime[row["universe_size"]]
+    return rows
+
+
+def linear_fit(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    slope, intercept = np.polyfit(x, y, 1)
+    pred = slope * x + intercept
+    r2 = 1.0 - np.sum((y - pred) ** 2) / np.sum((y - np.mean(y)) ** 2)
+    return float(slope), float(intercept), float(r2)
+
+
+def build_summary(rows: list[dict]) -> dict:
+    n = np.array([r["universe_size"] for r in rows], dtype=float)
+    ops = np.array([r["element_ops"]["mean"] for r in rows])
+    t = np.array([r["time_us_median"] for r in rows])
+    slope, intercept, r2 = linear_fit(n, ops)
+    t_slope, t_intercept, t_r2 = linear_fit(n, t)
+    total = REPS * len(rows)
+    suboptimal = sum(r["greedy_suboptimal"] for r in rows)
 
     return {
-        "sizes": sizes,
-        "element_ops": element_ops,
-        "subset_evals": subset_evals_list,
-        "cover_sizes": cover_sizes,
+        "ops_linear_fit": {"slope": round(slope, 4), "intercept": round(intercept, 4), "r_squared": round(r2, 6)},
+        "ops_per_element_at_max_u": round(float(ops[-1] / n[-1]), 4),
+        "time_linear_fit_us": {"slope": round(t_slope, 5), "intercept": round(t_intercept, 4), "r_squared": round(t_r2, 6)},
+        "pearson_time_vs_ops": round(float(np.corrcoef(ops, t)[0, 1]), 6),
+        "total_instances": total,
+        "greedy_suboptimal_instances": suboptimal,
+        "greedy_optimal_rate": round(1 - suboptimal / total, 6),
+        "max_ratio_greedy_over_optimal": round(max(r["max_ratio"] for r in rows), 4),
+        "avg_greedy_cover": round(float(np.mean([r["greedy_cover"]["mean"] for r in rows])), 4),
+        "avg_optimal_cover": round(float(np.mean([r["optimal_cover_mean"] for r in rows])), 4),
     }
 
 
-def plot_cost_curve(results: dict[str, list[int]], output_path: str) -> None:
-    """
-    Plota a curva de custo observada usando matplotlib para analisar como o
-    algoritmo escala de |U| = 10 até |U| = 1000 com |F| = 10 fixo.
-    """
-    sizes = np.array(results["sizes"])
-    ops = np.array(results["element_ops"])
-    evals = np.array(results["subset_evals"])
-
-    # Ajuste linear (mínimos quadrados) para demonstrar o comportamento O(|U|)
-    slope, intercept = np.polyfit(sizes, ops, 1)
-    linear_fit = slope * sizes + intercept
-    r_squared = 1.0 - (np.sum((ops - linear_fit) ** 2) / np.sum((ops - np.mean(ops)) ** 2))
-
-    # Ajuste logarítmico para comparação visual
-    log_sizes = np.log(sizes)
-    log_slope, log_intercept = np.polyfit(log_sizes, ops, 1)
-    log_fit = log_slope * log_sizes + log_intercept
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.8), dpi=140)
-    fig.suptitle(
-        "Escalabilidade do Set Cover Guloso: |U| de 10 a 1000 (|F| = 10 constante)",
-        fontsize=14,
-        fontweight="bold",
-        y=0.98,
-    )
-
-    # --- Gráfico 1: Custo em Operações Elementares vs |U| ---
-    ax1.scatter(
-        sizes,
-        ops,
-        s=10,
-        alpha=0.35,
-        color="#2563eb",
-        label="Custo observado (operações por |U|)",
-    )
-    ax1.plot(
-        sizes,
-        linear_fit,
-        color="#dc2626",
-        linewidth=2.2,
-        label=f"Tendência Linear O(|U|): y ≈ {slope:.1f}·|U| + {intercept:.0f} (R² = {r_squared:.4f})",
-    )
-    ax1.plot(
-        sizes,
-        log_fit,
-        color="#16a34a",
-        linestyle="--",
-        linewidth=1.8,
-        label="Referência Logarítmica O(log |U|)",
-    )
-    ax1.set_title("Custo Computacional (Operações de Conjunto vs. |U|)", fontsize=11, fontweight="bold")
-    ax1.set_xlabel("Tamanho do Universo |U|", fontsize=10)
-    ax1.set_ylabel("Quantidade de Operações Elementares", fontsize=10)
-    ax1.grid(True, linestyle=":", alpha=0.6)
-    ax1.legend(loc="upper left", fontsize=9)
-
-    # --- Gráfico 2: Avaliações de Subconjuntos (Passos Gulosos * |F|) vs |U| ---
-    # Média móvel de 25 pontos para destacar a tendência
-    window = 25
-    evals_smooth = np.convolve(evals, np.ones(window) / window, mode="valid")
-    sizes_smooth = sizes[window - 1 :]
-
-    ax2.scatter(
-        sizes,
-        evals,
-        s=10,
-        alpha=0.25,
-        color="#7c3aed",
-        label="Avaliações de subconjuntos (|C*| × |F|)",
-    )
-    ax2.plot(
-        sizes_smooth,
-        evals_smooth,
-        color="#4c1d95",
-        linewidth=2.2,
-        label=f"Média móvel ({window} instâncias)",
-    )
-    ax2.axhline(
-        y=100,
-        color="#dc2626",
-        linestyle="--",
-        linewidth=1.5,
-        label="Teto teórico máximo (|F|² = 100 avaliações)",
-    )
-    ax2.set_title("Iterações sobre F (Limitadas por |F| = 10 fixo)", fontsize=11, fontweight="bold")
-    ax2.set_xlabel("Tamanho do Universo |U|", fontsize=10)
-    ax2.set_ylabel("Avaliações de Subconjuntos (Passos × |F|)", fontsize=10)
-    ax2.set_ylim(0, 115)
-    ax2.grid(True, linestyle=":", alpha=0.6)
-    ax2.legend(loc="lower right", fontsize=9)
-
-    plt.tight_layout(rect=[0, 0, 1, 0.94])
-    plt.savefig(output_path)
-    print(f"\n[✔] Gráfico salvo com sucesso em: {output_path}")
-
-    # Exibe a janela do gráfico caso não esteja em modo headless bloqueante
-    if os.environ.get("MPLBACKEND", "").lower() != "agg":
-        plt.show(block=False)
-        plt.pause(0.1)
-    plt.close(fig)
-
-
-def print_summary(results: dict[str, list[int]]) -> None:
-    if sys.platform == "win32":
-        sys.stdout.reconfigure(encoding="utf-8")
-
-    sizes = results["sizes"]
-    ops = results["element_ops"]
-    evals = results["subset_evals"]
-    covers = results["cover_sizes"]
-
-    slope, intercept = np.polyfit(sizes, ops, 1)
-    r_squared = 1.0 - (
-        np.sum((np.array(ops) - (slope * np.array(sizes) + intercept)) ** 2)
-        / np.sum((np.array(ops) - np.mean(ops)) ** 2)
-    )
-
-    line = "─" * 74
+def print_summary(rows: list[dict], summary: dict) -> None:
+    line = "─" * 92
     print(f"\n╭{line}╮")
-    print(f"│{'EXPERIMENTO DINÂMICO — SET COVER (|U| = 10..1000, |F| = 10)':^74}│")
+    print(f"│{f'EXPERIMENTO DINÂMICO — SET COVER GULOSO (|U| = {MIN_U}..{MAX_U}, |F| = {NUM_SUBSETS}, {REPS} rep./n)':^92}│")
     print(f"╰{line}╯")
 
-    print("\n1. AMOSTRA DE RESULTADOS POR TAMANHO DE |U|:")
-    print(f"   {'|U|':>6} │ {'|F|':>4} │ {'|C*| (Passos)':>14} │ {'Avaliações de F':>16} │ {'Custo (Operações)':>18}")
-    print(f"   {'─'*6}─┼─{'─'*4}─┼─{'─'*14}─┼─{'─'*16}─┼─{'─'*18}")
-
-    sample_points = [10, 50, 100, 250, 500, 750, 1000]
-    for target in sample_points:
-        idx = target - sizes[0]
+    print("\n1. AMOSTRA (médias sobre as repetições de cada n):")
+    header = f"   {'n':>5} │ {'|C| guloso':>10} │ {'|C*| ótimo':>10} │ {'indisp.':>7} │ {'aval. F':>7} │ {'operações':>10} │ {'ops/n':>6} │ {'tempo (µs)':>10}"
+    print(header)
+    print("   " + "─" * (len(header) - 3))
+    for target in (10, 50, 100, 250, 500, 750, 1000):
+        r = rows[target - MIN_U]
         print(
-            f"   {sizes[idx]:>6} │ {10:>4} │ {covers[idx]:>14} │ {evals[idx]:>16} │ {ops[idx]:>18,}"
+            f"   {r['universe_size']:>5} │ {r['greedy_cover']['mean']:>10.1f} │ {r['optimal_cover_mean']:>10.1f} │ "
+            f"{r['indispensable_mean']:>7.1f} │ {r['subset_evals_mean']:>7.0f} │ {r['element_ops']['mean']:>10,.0f} │ "
+            f"{r['element_ops']['mean'] / r['universe_size']:>6.2f} │ {r['time_us_median']:>10.1f}"
         )
 
-    print("\n2. ANÁLISE DE ESCALABILIDADE NA PRÁTICA:")
-    print(f"   • Equação de Tendência Linear : Custo(|U|) ≈ {slope:.2f} · |U| + {intercept:.1f}")
-    print(f"   • Coeficiente de Determinação : R² = {r_squared:.4f} (forte aderência linear)")
+    fit = summary["ops_linear_fit"]
+    print("\n2. ESCALABILIDADE:")
+    print(f"   • Custo(n) ≈ {fit['slope']:.2f}·n {fit['intercept']:+.1f}   (R² = {fit['r_squared']:.4f})")
+    print(f"   • Correlação tempo real × operações: r = {summary['pearson_time_vs_ops']:.4f}")
+    print("\n3. QUALIDADE DO GULOSO (vs. ótimo exato):")
     print(
-        "   • Conclusão Prática           : Com |F| = 10 fixo, a quantidade de passos gulosos\n"
-        "     satura rapidamente (limitada ao teto de 10 subconjuntos), enquanto o custo total\n"
-        "     de operações sobre os elementos cresce de forma LINEAR O(|U|)."
+        f"   • Ótimo em {summary['greedy_optimal_rate']:.1%} das {summary['total_instances']:,} instâncias; "
+        f"pior razão |C|/|C*| = {summary['max_ratio_greedy_over_optimal']:.3f}"
     )
 
 
-def save_results_json(
-    results: dict[str, list[int]],
-    output_path: str,
-    min_u: int,
-    max_u: int,
-    num_subsets: int,
-    seed: int,
-) -> None:
-    """
-    Exporta os parâmetros do experimento, o resumo estatístico e os dados
-    por tamanho de |U| em formato JSON.
-    """
-    sizes = np.array(results["sizes"])
-    ops = np.array(results["element_ops"])
+def rounded(obj, digits: int = 4):
+    if isinstance(obj, float):
+        return round(obj, digits)
+    if isinstance(obj, dict):
+        return {k: rounded(v, digits) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [rounded(v, digits) for v in obj]
+    return obj
 
-    slope, intercept = np.polyfit(sizes, ops, 1)
-    linear_fit = slope * sizes + intercept
-    r_squared = float(
-        1.0 - (np.sum((ops - linear_fit) ** 2) / np.sum((ops - np.mean(ops)) ** 2))
-    )
 
+def save_results_json(rows: list[dict], summary: dict, path: str) -> None:
+    rows = rounded(rows)
     payload = {
         "experiment": {
-            "min_u": min_u,
-            "max_u": max_u,
-            "num_subsets": num_subsets,
-            "subset_prob": 0.35,
-            "seed": seed,
-            "total_instances": len(results["sizes"]),
+            "min_u": MIN_U,
+            "max_u": MAX_U,
+            "num_subsets": NUM_SUBSETS,
+            "subset_prob": SUBSET_PROB,
+            "reps_per_size": REPS,
+            "seed": SEED,
+            "timing": (
+                f"guloso sem instrumentação; {TIMING_REPS} instâncias por n; {TIMING_ROUNDS} rodadas em ordem "
+                "aleatória de n; mínimo entre rodadas, mediana entre instâncias"
+            ),
         },
-        "summary": {
-            "linear_fit_slope": round(float(slope), 4),
-            "linear_fit_intercept": round(float(intercept), 4),
-            "r_squared": round(r_squared, 6),
-            "min_element_ops": int(min(results["element_ops"])),
-            "max_element_ops": int(max(results["element_ops"])),
-            "avg_cover_size": round(float(np.mean(results["cover_sizes"])), 4),
-        },
-        "results": [
-            {
-                "universe_size": u_size,
-                "num_subsets": num_subsets,
-                "cover_size": c_size,
-                "subset_evals": evals,
-                "element_ops": e_ops,
-            }
-            for u_size, c_size, evals, e_ops in zip(
-                results["sizes"],
-                results["cover_sizes"],
-                results["subset_evals"],
-                results["element_ops"],
-            )
-        ],
+        "summary": summary,
+        "results": rows,
     }
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-
-    print(f"[✔] Resultados salvos em JSON em: {output_path}")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=1, ensure_ascii=False)
+    print(f"\n[✔] Resultados salvos em: {path}")
 
 
 def main() -> None:
-    os.environ.setdefault("MPLBACKEND", "Agg")
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    output_plot = os.path.join(script_dir, "cost_curve.png")
     output_json = os.path.join(script_dir, "results.json")
 
-    min_u, max_u, num_subsets, seed = 10, 1000, 10, 42
-    results = run_experiment(min_u=min_u, max_u=max_u, num_subsets=num_subsets, seed=seed)
-    print_summary(results)
-    save_results_json(results, output_json, min_u, max_u, num_subsets, seed)
-    plot_cost_curve(results, output_plot)
+    print(f"Executando {REPS * (MAX_U - MIN_U + 1):,} instâncias…")
+    rows = run_experiment()
+    summary = build_summary(rows)
+    print_summary(rows, summary)
+    save_results_json(rows, summary, output_json)
+
+    import dynamic_plots  # gera as figuras a partir do JSON salvo
+
+    dynamic_plots.main(output_json)
 
 
 if __name__ == "__main__":

@@ -38,5 +38,3 @@ Uma cobertura válida de tamanho $2$ é $\mathcal{C}^* = \{S_1, S_4\}$, pois:
 $$S_1 \cup S_4 = \{1, 2, 3\} \cup \{4, 5, 6\} = \{1, 2, 3, 4, 5, 6\} = U$$
 
 (Observação: Na versão de decisão do problema — relevante no estudo de NP-completude da ementa —, dado adicionalmente um inteiro $k$, pergunta-se se existe uma cobertura $\mathcal{C} \subseteq \mathcal{F}$ com $\vert{}\mathcal{C}\vert{} \le k$.)
-
-Se você quiser o enunciado adaptado para **grafos** (como *Vertex Cover* ou *Dominating Set*) ou no estilo de **atividade prática/prova** da disciplina, posso ajustar o formato.
