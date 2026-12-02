@@ -61,7 +61,28 @@ T(n, m) = O\big(m \cdot n \cdot \min(m, n)\big).
 
 Com $`m = 10`$ fixo, como no experimento, isso é **$`O(n)`$**.
 
-**Qualidade.** O guloso é uma aproximação com fator $`H(\Delta) = 1 + \tfrac12 + \dots + \tfrac1\Delta \le \ln \Delta + 1`$, onde $`\Delta = \max_S \lvert S\rvert`$. Ou seja, $`\lvert\mathcal{C}\rvert \le H(\Delta)\cdot\lvert\mathcal{C}^*\rvert`$, mas ele **não garante o ótimo**. A seção 3.2 mostra uma instância em que ele erra.
+**Qualidade.** O guloso não garante o ótimo, mas existe um limite para o quanto ele pode errar:
+
+```math
+\lvert\mathcal{C}\rvert \;\le\; H(\Delta)\cdot\lvert\mathcal{C}^*\rvert,
+```
+
+em que:
+
+- $`\Delta = \max_{S \in \mathcal{F}} \lvert S\rvert`$ é o **tamanho do maior subconjunto** da família;
+- $`H(k)`$ é o **$`k`$-ésimo número harmônico**, a soma dos inversos de $`1`$ a $`k`$:
+
+```math
+H(k) = 1 + \frac12 + \frac13 + \dots + \frac1k.
+```
+
+Os primeiros valores são $`H(1) = 1`$, $`H(2) = 1{,}5`$, $`H(3) \approx 1{,}83`$, $`H(4) \approx 2{,}08`$ e $`H(10) \approx 2{,}93`$. $`H(k)`$ cresce devagar, como um logaritmo: $`H(k) \le \ln k + 1`$.
+
+Ou seja, $`H(\Delta)`$ é o **fator de aproximação**: no pior caso, o guloso usa até $`H(\Delta)`$ vezes mais subconjuntos que o ótimo. No Exemplo 1 (seção 3.1), o maior subconjunto tem 3 elementos, então $`\lvert\mathcal{C}\rvert \le 1{,}83 \cdot \lvert\mathcal{C}^*\rvert`$. Como o ótimo ali usa 2 subconjuntos, o guloso nunca usaria mais que $`\lfloor 3{,}67 \rfloor = 3`$.
+
+*De onde vem a soma harmônica.* Quando o guloso escolhe um subconjunto que cobre $`g`$ elementos novos, cada um desses elementos "paga" $`1/g`$, de modo que o total pago é exatamente $`\lvert\mathcal{C}\rvert`$. Agora pegue um subconjunto $`S`$ da solução ótima, com $`k \le \Delta`$ elementos. Enquanto restam $`r`$ elementos de $`S`$ descobertos, o próprio $`S`$ teria ganho $`r`$, então o guloso escolhe algo com ganho $`g \ge r`$ e o elemento coberto paga no máximo $`1/r`$. Os elementos de $`S`$ pagam então, no máximo, $`\tfrac1k + \tfrac1{k-1} + \dots + 1 = H(k) \le H(\Delta)`$. Somando sobre os $`\lvert\mathcal{C}^*\rvert`$ subconjuntos ótimos, que cobrem todos os elementos, obtém-se o limite.
+
+A seção 3.2 mostra uma instância em que o guloso de fato erra.
 
 Implementação: [`static_problem/static_solution.py`](./static_problem/static_solution.py), função `greedy_set_cover`.
 
